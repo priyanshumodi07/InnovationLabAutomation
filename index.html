@@ -1,10 +1,15 @@
+Analyzed index.html:L1-557
+
+Here is the complete updated website code from [index.html](file:///home/usr/.gemini/antigravity/scratch/esp32-relay-dashboard/index.html):
+
+```html
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>ESP32-S3 Relay Dashboard</title>
-  <!-- Fast reliable MQTT library over HTTPS -->
+  <!-- Fast reliable MQTT library -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/mqtt/4.3.7/mqtt.min.js"></script>
   <script>
     if (typeof mqtt === "undefined") {
@@ -28,7 +33,7 @@
       --transition: 0ms;
     }
     * { 
-      box-sizing: border-box; 
+      box-sizing: border-box;
       -webkit-tap-highlight-color: transparent;
     }
     body {
@@ -254,7 +259,16 @@
       <button class="btn-ghost" id="reconnect-btn">↻ Reconnect</button>
     </div>
 
-    <!-- 8 Hardware Channel Cards -->
+    <!-- 8 Cards:
+         Relay 1 (Pin 21) ⇄ Switch 23
+         Relay 2 (Pin 19) ⇄ Switch 22
+         Relay 3 (Pin 18) ⇄ Switch 34
+         Relay 4 (Pin 17) ⇄ Switch 32
+         Relay 5 (Pin 16) ⇄ Switch 33
+         Relay 6 (Pin 4)  ⇄ Switch 25
+         Relay 7 (Pin 13) ⇄ Switch 26
+         Relay 8 (Pin 14) ⇄ Switch 27
+    -->
     <div class="grid" id="cards"></div>
 
     <div class="footer">
@@ -295,6 +309,15 @@
 
     // ---- ESP32 Online / Offline Tracking ----
     let espLastSeen = 0;
+    let currentEspIp = "";
+
+    function updateOtaBadge(online) {
+      if (!otaLink || !espIpText || !currentEspIp) return;
+      otaLink.href = `http://${currentEspIp}/update`;
+      espIpText.textContent = online ? `OTA: ${currentEspIp}` : `OTA: ${currentEspIp} (Offline)`;
+      otaLink.style.opacity = online ? "1" : "0.5";
+      otaLink.style.display = "inline-flex";
+    }
 
     function markEspOnline() {
       espLastSeen = Date.now();
@@ -302,6 +325,7 @@
       espDot.classList.add("connected");
       espText.textContent = "ESP32 Online";
       espText.style.color = "var(--success)";
+      updateOtaBadge(true);
     }
 
     function markEspOffline() {
@@ -309,6 +333,7 @@
       espDot.classList.remove("connected");
       espText.textContent = "ESP32 Offline";
       espText.style.color = "var(--danger)";
+      updateOtaBadge(false);
     }
 
     // Industrial Watchdog: if no heartbeat or message received for > 6 seconds, mark Offline
@@ -376,13 +401,6 @@
       relay.stateEl.classList.toggle("on", on);
       relay.stateEl.querySelector("span:last-child").textContent = on ? "ON" : "OFF";
       relay.toggleEl.classList.toggle("on", on);
-
-      // Atomically keep the switch status indicator in sync!
-      const swTextEl = document.getElementById(`sw-state-${idx}`);
-      if (swTextEl) {
-        swTextEl.textContent = `· [${on ? "ON" : "OFF"}]`;
-        swTextEl.style.color = on ? "var(--success)" : "var(--muted)";
-      }
     }
 
     // ---- MQTT Client Setup ----
@@ -415,10 +433,11 @@
       client.on("offline",   () => setConnectionState(false));
       client.on("error",     (err) => console.error("MQTT error:", err));
 
-      client.on("message", (topic, payload) => {
+      client.on("message", (topic, payload, packet) => {
         const raw = payload.toString().trim();
         const rawUpper = raw.toUpperCase();
         const isOn = (rawUpper === "ON" || rawUpper === "1" || rawUpper === "ALL_ON");
+        const isRetained = Boolean(packet && packet.retain);
 
         // 1. ESP32 LWT Status
         if (topic === `${BASE_TOPIC}/status` || topic.endsWith("/status")) {
@@ -433,15 +452,16 @@
         // 2. ESP32 Local IP address for OTA link
         if (topic === `${BASE_TOPIC}/ip` || topic.endsWith("/ip")) {
           if (raw.length >= 7) {
-            otaLink.href = `http://${raw}/update`;
-            espIpText.textContent = `OTA: ${raw}`;
-            otaLink.style.display = "inline-flex";
+            currentEspIp = raw;
+            updateOtaBadge(espDot.classList.contains("connected"));
           }
           return;
         }
 
-        // 3. Any incoming message proves ESP32 is online
-        markEspOnline();
+        // 3. Any live (non-retained) incoming message proves ESP32 is online
+        if (!isRetained) {
+          markEspOnline();
+        }
 
         // 4. System All command reflection
         if (topic.endsWith("/system/all")) {
@@ -484,34 +504,29 @@
       client.subscribe(`${BASE_TOPIC}/ip`, { qos: 0 });
     }
 
-    // Fast QoS 0 retained command dispatch
+    // Fast QoS 0 non-retained command dispatch (prevents stale web commands overriding physical switches)
     function publishCommand(idx, on) {
       if (!client || !client.connected) return;
-      client.publish(`${BASE_TOPIC}/relay/${idx}/cmd`, on ? "ON" : "OFF", { qos: 0, retain: true });
+      client.publish(`${BASE_TOPIC}/relay/${idx}/cmd`, on ? "ON" : "OFF", { qos: 0, retain: false });
     }
 
     function publishAllOn() {
       if (!client || !client.connected) return;
       client.publish(`${BASE_TOPIC}/system/all`, "ALL_ON", { qos: 0, retain: false });
-      relays.forEach(r => {
-        updateRelayState(r.idx, true);
-        publishCommand(r.idx, true);
-      });
+      relays.forEach(r => updateRelayState(r.idx, true));
     }
 
     function publishAllOff() {
       if (!client || !client.connected) return;
       client.publish(`${BASE_TOPIC}/system/all`, "ALL_OFF", { qos: 0, retain: false });
-      relays.forEach(r => {
-        updateRelayState(r.idx, false);
-        publishCommand(r.idx, false);
-      });
+      relays.forEach(r => updateRelayState(r.idx, false));
     }
 
     // ---- UI Click Handlers (Instant 0ms tactile response on Card or Switch) ----
     relays.forEach(r => {
       const handleToggle = (e) => {
         e.preventDefault();
+        if (!client || !client.connected) return;
         const willTurnOn = !r.toggleEl.classList.contains("on");
         // Instant visual update (0ms delay)
         updateRelayState(r.idx, willTurnOn);
@@ -545,3 +560,4 @@
   </script>
 </body>
 </html>
+```
