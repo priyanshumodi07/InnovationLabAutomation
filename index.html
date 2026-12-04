@@ -111,6 +111,23 @@
       border: 1px solid rgba(255,255,255,0.08);
     }
     .btn-ghost:active { transform: scale(0.97); }
+    .btn-flow {
+      background: #0284c7;
+      color: #ffffff;
+      box-shadow: 0 4px 14px rgba(2,132,199,0.3);
+    }
+    .btn-flow:active { transform: scale(0.97); }
+    .btn-loop-flow {
+      background: #7c3aed;
+      color: #ffffff;
+      box-shadow: 0 4px 14px rgba(124,58,237,0.3);
+    }
+    .btn-loop-flow:active { transform: scale(0.97); }
+    .btn-flow.active,
+    .btn-loop-flow.active {
+      outline: 2px solid #ffffff;
+      box-shadow: 0 0 0 4px rgba(56,189,248,0.28);
+    }
 
     .grid {
       display: grid;
@@ -250,6 +267,9 @@
       <button class="btn-all-on" id="all-on-btn">⚡ ALL ON</button>
       <!-- ALL OFF BUTTON -->
       <button class="btn-all-off" id="all-off-btn">⬛ ALL OFF</button>
+      <!-- FLOW BUTTONS -->
+      <button class="btn-flow" id="flow-btn">🌊 Flow</button>
+      <button class="btn-loop-flow" id="loop-flow-btn">🔁 Loop Flow</button>
       <!-- RECONNECT BUTTON -->
       <button class="btn-ghost" id="reconnect-btn">↻ Reconnect</button>
     </div>
@@ -300,6 +320,8 @@
     const clientIdPill = document.getElementById("client-id-pill");
     const allOnBtn = document.getElementById("all-on-btn");
     const allOffBtn = document.getElementById("all-off-btn");
+    const flowBtn = document.getElementById("flow-btn");
+    const loopFlowBtn = document.getElementById("loop-flow-btn");
     const reconnectBtn = document.getElementById("reconnect-btn");
 
     // ---- ESP32 Online / Offline Tracking ----
@@ -377,12 +399,17 @@
         connText.textContent = "Broker Connected";
         allOnBtn.classList.remove("disabled");
         allOffBtn.classList.remove("disabled");
+        flowBtn.classList.remove("disabled");
+        loopFlowBtn.classList.remove("disabled");
         reconnectBtn.classList.add("disabled");
       } else {
+        stopFlow();
         connDot.classList.remove("connected");
         connText.textContent = "Broker Disconnected";
         allOnBtn.classList.add("disabled");
         allOffBtn.classList.add("disabled");
+        flowBtn.classList.add("disabled");
+        loopFlowBtn.classList.add("disabled");
         reconnectBtn.classList.remove("disabled");
         markEspOffline();
       }
@@ -499,6 +526,78 @@
       client.subscribe(`${BASE_TOPIC}/ip`, { qos: 0 });
     }
 
+    // ---- Flow & Loop Flow Sequencer (Moderate 650ms Delay) ----
+    const FLOW_STEP_DELAY_MS = 650;
+    let flowTimerId = null;
+    let flowRunId = 0;
+    let activeFlowMode = null; // null | "once" | "loop"
+
+    function updateFlowButtonsUI() {
+      flowBtn.classList.toggle("active", activeFlowMode === "once");
+      loopFlowBtn.classList.toggle("active", activeFlowMode === "loop");
+      flowBtn.textContent = activeFlowMode === "once" ? "■ Stop Flow" : "🌊 Flow";
+      loopFlowBtn.textContent = activeFlowMode === "loop" ? "■ Stop Loop Flow" : "🔁 Loop Flow";
+    }
+
+    function stopFlow() {
+      flowRunId++;
+      if (flowTimerId !== null) {
+        clearTimeout(flowTimerId);
+        flowTimerId = null;
+      }
+      if (activeFlowMode !== null) {
+        activeFlowMode = null;
+        updateFlowButtonsUI();
+      }
+    }
+
+    function startFlow(loop) {
+      if (!client || !client.connected) return;
+      const targetMode = loop ? "loop" : "once";
+
+      // Clicking the already active flow button stops it
+      if (activeFlowMode === targetMode) {
+        stopFlow();
+        return;
+      }
+
+      stopFlow();
+      const myRunId = ++flowRunId;
+      activeFlowMode = targetMode;
+      updateFlowButtonsUI();
+
+      let stepIndex = 0;
+      const totalSteps = relays.length * 2; // 1..8 ON sequentially, then 1..8 OFF sequentially
+
+      function runStep() {
+        if (myRunId !== flowRunId || !client || !client.connected) {
+          if (myRunId === flowRunId) stopFlow();
+          return;
+        }
+
+        const turningOn = stepIndex < relays.length;
+        const relayIdx = (stepIndex % relays.length) + 1;
+
+        updateRelayState(relayIdx, turningOn);
+        publishCommand(relayIdx, turningOn);
+
+        stepIndex++;
+        if (stepIndex >= totalSteps) {
+          if (!loop) {
+            activeFlowMode = null;
+            flowTimerId = null;
+            updateFlowButtonsUI();
+            return;
+          }
+          stepIndex = 0;
+        }
+
+        flowTimerId = setTimeout(runStep, FLOW_STEP_DELAY_MS);
+      }
+
+      runStep();
+    }
+
     // Fast QoS 0 non-retained command dispatch (prevents stale web commands overriding physical switches)
     function publishCommand(idx, on) {
       if (!client || !client.connected) return;
@@ -507,12 +606,14 @@
 
     function publishAllOn() {
       if (!client || !client.connected) return;
+      stopFlow();
       client.publish(`${BASE_TOPIC}/system/all`, "ALL_ON", { qos: 0, retain: false });
       relays.forEach(r => updateRelayState(r.idx, true));
     }
 
     function publishAllOff() {
       if (!client || !client.connected) return;
+      stopFlow();
       client.publish(`${BASE_TOPIC}/system/all`, "ALL_OFF", { qos: 0, retain: false });
       relays.forEach(r => updateRelayState(r.idx, false));
     }
@@ -522,6 +623,7 @@
       const handleToggle = (e) => {
         e.preventDefault();
         if (!client || !client.connected) return;
+        stopFlow();
         const willTurnOn = !r.toggleEl.classList.contains("on");
         // Instant visual update (0ms delay)
         updateRelayState(r.idx, willTurnOn);
@@ -540,6 +642,16 @@
     allOffBtn.addEventListener("click", (e) => {
       e.preventDefault();
       publishAllOff();
+    });
+
+    flowBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      startFlow(false);
+    });
+
+    loopFlowBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      startFlow(true);
     });
 
     reconnectBtn.addEventListener("click", (e) => {
