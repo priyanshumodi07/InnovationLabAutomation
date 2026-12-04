@@ -1,8 +1,3 @@
-Analyzed index.html:L1-557
-
-Here is the complete updated website code from [index.html](file:///home/usr/.gemini/antigravity/scratch/esp32-relay-dashboard/index.html):
-
-```html
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -451,7 +446,7 @@ Here is the complete updated website code from [index.html](file:///home/usr/.ge
 
         // 2. ESP32 Local IP address for OTA link
         if (topic === `${BASE_TOPIC}/ip` || topic.endsWith("/ip")) {
-          if (raw.length >= 7) {
+          if (/^\d{1,3}(\.\d{1,3}){3}$/.test(raw)) {
             currentEspIp = raw;
             updateOtaBadge(espDot.classList.contains("connected"));
           }
@@ -560,4 +555,3 @@ Here is the complete updated website code from [index.html](file:///home/usr/.ge
   </script>
 </body>
 </html>
-```
