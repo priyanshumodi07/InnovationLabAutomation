@@ -402,7 +402,8 @@
     });
 
     // ---- ACK-Gated Web Sequencer State ----
-    const FLOW_STEP_DELAY_MS = 160;
+    const FLOW_STEP_DELAY_MS = 80;
+    const FLOW_MIN_PAUSE_MS = 20;
     const ALL_STEP_DELAY_MS = 325;
     const ACK_TIMEOUT_MS = 2000;
     let sequenceTimerId = null;
@@ -605,12 +606,13 @@
     // Dispatches 1 MQTT command and waits for live hardware state confirmation before continuing
     function dispatchAckStep(runId, idx, expectedOn, onAdvance) {
       clearAckTimer();
+      const sentAt = Date.now();
       pendingAck = {
         runId,
         type: "relay",
         idx,
         expectedOn,
-        onMatch: onAdvance
+        onMatch: () => onAdvance(Math.max(0, Date.now() - sentAt))
       };
       ackTimeoutId = setTimeout(() => {
         if (runId !== sequenceRunId) return;
@@ -620,13 +622,13 @@
           stopSequence();
           return;
         }
-        onAdvance();
+        onAdvance(FLOW_STEP_DELAY_MS);
       }, ACK_TIMEOUT_MS);
 
       publishCommand(idx, expectedOn);
     }
 
-    // Flow / Loop Flow: Relay 1 ON -> 160ms -> Relay 1 OFF -> 160ms -> Relay 2 ON -> ... -> Relay 8 OFF
+    // Flow / Loop Flow: Relay 1 ON -> OFF -> Relay 2 ON -> OFF -> ... -> Relay 8 OFF (80ms target beat)
     function startFlow(loop) {
       if (!client || !client.connected) return;
       const targetMode = loop ? "loop" : "flow";
@@ -656,7 +658,7 @@
         stepIndex++;
         const isLastStep = (stepIndex >= totalSteps);
 
-        dispatchAckStep(myRunId, relayIdx, turningOn, () => {
+        dispatchAckStep(myRunId, relayIdx, turningOn, (rttMs) => {
           if (myRunId !== sequenceRunId) return;
           if (isLastStep) {
             if (!loop) {
@@ -665,7 +667,8 @@
             }
             stepIndex = 0;
           }
-          sequenceTimerId = setTimeout(runStep, FLOW_STEP_DELAY_MS);
+          const stepPauseMs = Math.max(FLOW_MIN_PAUSE_MS, FLOW_STEP_DELAY_MS - rttMs);
+          sequenceTimerId = setTimeout(runStep, stepPauseMs);
         });
       }
 
