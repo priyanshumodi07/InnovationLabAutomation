@@ -402,8 +402,8 @@
     });
 
     // ---- ACK-Gated Web Sequencer State ----
-    const FLOW_STEP_DELAY_MS = 80;
-    const FLOW_MIN_PAUSE_MS = 20;
+    const FLOW_ON_DURATION_MS = 50;
+    const FLOW_MIN_DWELL_MS = 15;
     const ALL_STEP_DELAY_MS = 325;
     const ACK_TIMEOUT_MS = 2000;
     let sequenceTimerId = null;
@@ -603,8 +603,8 @@
       }
     }
 
-    // Dispatches 1 MQTT command and waits for live hardware state confirmation before continuing
-    function dispatchAckStep(runId, idx, expectedOn, onAdvance) {
+    // Dispatches 1 MQTT command (with optional back-to-back prevOffIdx OFF for 0ms handoff) and waits for live ACK
+    function dispatchAckStep(runId, idx, expectedOn, onAdvance, prevOffIdx = null) {
       clearAckTimer();
       const sentAt = Date.now();
       pendingAck = {
@@ -622,13 +622,16 @@
           stopSequence();
           return;
         }
-        onAdvance(FLOW_STEP_DELAY_MS);
+        onAdvance(FLOW_ON_DURATION_MS);
       }, ACK_TIMEOUT_MS);
 
+      if (prevOffIdx !== null) {
+        publishCommand(prevOffIdx, false);
+      }
       publishCommand(idx, expectedOn);
     }
 
-    // Flow / Loop Flow: Relay 1 ON -> OFF -> Relay 2 ON -> OFF -> ... -> Relay 8 OFF (80ms target beat)
+    // Flow / Loop Flow: Zero-gap handoff (Relay 1 -> 2 -> ... -> 8), each light stays ON for 50ms
     function startFlow(loop) {
       if (!client || !client.connected) return;
       const targetMode = loop ? "loop" : "flow";
@@ -644,35 +647,51 @@
       activeSequenceMode = targetMode;
       updateSequenceButtonsUI();
 
-      let stepIndex = 0;
-      const totalSteps = relays.length * 2; // 2 steps per relay: ON then OFF
+      let currentRelay = 1;
+      let prevRelay = null;
 
-      function runStep() {
+      function runHandoffStep() {
         if (myRunId !== sequenceRunId || !client || !client.connected) {
           if (myRunId === sequenceRunId) stopSequence();
           return;
         }
 
-        const relayIdx = Math.floor(stepIndex / 2) + 1;
-        const turningOn = (stepIndex % 2 === 0);
-        stepIndex++;
-        const isLastStep = (stepIndex >= totalSteps);
+        const activeIdx = currentRelay;
+        const turnOffPrevIdx = prevRelay;
 
-        dispatchAckStep(myRunId, relayIdx, turningOn, (rttMs) => {
+        dispatchAckStep(myRunId, activeIdx, true, (rttMs) => {
           if (myRunId !== sequenceRunId) return;
-          if (isLastStep) {
-            if (!loop) {
-              stopSequence();
+          const dwellMs = Math.max(FLOW_MIN_DWELL_MS, FLOW_ON_DURATION_MS - rttMs);
+
+          sequenceTimerId = setTimeout(() => {
+            if (myRunId !== sequenceRunId || !client || !client.connected) {
+              if (myRunId === sequenceRunId) stopSequence();
               return;
             }
-            stepIndex = 0;
-          }
-          const stepPauseMs = Math.max(FLOW_MIN_PAUSE_MS, FLOW_STEP_DELAY_MS - rttMs);
-          sequenceTimerId = setTimeout(runStep, stepPauseMs);
-        });
+
+            if (activeIdx >= relays.length) {
+              if (loop) {
+                // Seamless 8 -> 1 loop wrap with zero gap
+                prevRelay = activeIdx;
+                currentRelay = 1;
+                runHandoffStep();
+              } else {
+                // Final Relay 8 OFF cleanly ends one-shot Flow
+                dispatchAckStep(myRunId, activeIdx, false, () => {
+                  if (myRunId === sequenceRunId) stopSequence();
+                });
+              }
+              return;
+            }
+
+            prevRelay = activeIdx;
+            currentRelay = activeIdx + 1;
+            runHandoffStep();
+          }, dwellMs);
+        }, turnOffPrevIdx);
       }
 
-      // If any relay is currently ON, clear all OFF first before starting Relay 1
+      // If any relay is currently ON, clear all OFF first then start Relay 1 immediately
       const onRelayIds = relays.filter(r => r.toggleEl.classList.contains("on")).map(r => r.idx);
       if (onRelayIds.length > 0) {
         clearAckTimer();
@@ -681,19 +700,18 @@
           type: "preclear",
           targets: new Set(onRelayIds),
           onMatch: () => {
-            if (myRunId !== sequenceRunId) return;
-            sequenceTimerId = setTimeout(runStep, FLOW_STEP_DELAY_MS);
+            if (myRunId === sequenceRunId) runHandoffStep();
           }
         };
         ackTimeoutId = setTimeout(() => {
           if (myRunId !== sequenceRunId) return;
           clearAckTimer();
           relays.forEach(r => updateRelayState(r.idx, false));
-          runStep();
+          runHandoffStep();
         }, 650);
         client.publish(`${BASE_TOPIC}/system/all`, "ALL_OFF", { qos: 0, retain: false });
       } else {
-        runStep();
+        runHandoffStep();
       }
     }
 
