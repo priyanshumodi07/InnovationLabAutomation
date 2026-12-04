@@ -99,6 +99,10 @@
       box-shadow: 0 4px 14px rgba(22,163,74,0.3);
     }
     .btn-all-on:active { transform: scale(0.97); }
+    .btn-all-on.active {
+      outline: 2px solid #ffffff;
+      box-shadow: 0 0 0 4px rgba(34,197,94,0.3);
+    }
     .btn-all-off {
       background: #dc2626;
       color: #ffffff;
@@ -403,7 +407,7 @@
         loopFlowBtn.classList.remove("disabled");
         reconnectBtn.classList.add("disabled");
       } else {
-        stopFlow();
+        stopSequence();
         connDot.classList.remove("connected");
         connText.textContent = "Broker Disconnected";
         allOnBtn.classList.add("disabled");
@@ -526,57 +530,61 @@
       client.subscribe(`${BASE_TOPIC}/ip`, { qos: 0 });
     }
 
-    // ---- Flow & Loop Flow Sequencer (Moderate 650ms Delay) ----
-    const FLOW_STEP_DELAY_MS = 650;
-    let flowTimerId = null;
-    let flowRunId = 0;
-    let activeFlowMode = null; // null | "once" | "loop"
+    // ---- Relay Sequencer: Flow (320ms), Loop Flow (320ms), and Sequential ALL ON (650ms) ----
+    const FLOW_STEP_DELAY_MS = 320;
+    const ALL_ON_STEP_DELAY_MS = 650;
+    let sequenceTimerId = null;
+    let sequenceRunId = 0;
+    let activeSequenceMode = null; // null | "flow" | "loop" | "allOn"
 
-    function updateFlowButtonsUI() {
-      flowBtn.classList.toggle("active", activeFlowMode === "once");
-      loopFlowBtn.classList.toggle("active", activeFlowMode === "loop");
-      flowBtn.textContent = activeFlowMode === "once" ? "■ Stop Flow" : "🌊 Flow";
-      loopFlowBtn.textContent = activeFlowMode === "loop" ? "■ Stop Loop Flow" : "🔁 Loop Flow";
+    function updateSequenceButtonsUI() {
+      flowBtn.classList.toggle("active", activeSequenceMode === "flow");
+      loopFlowBtn.classList.toggle("active", activeSequenceMode === "loop");
+      allOnBtn.classList.toggle("active", activeSequenceMode === "allOn");
+      flowBtn.textContent = activeSequenceMode === "flow" ? "■ Stop Flow" : "🌊 Flow";
+      loopFlowBtn.textContent = activeSequenceMode === "loop" ? "■ Stop Loop Flow" : "🔁 Loop Flow";
+      allOnBtn.textContent = activeSequenceMode === "allOn" ? "■ Stop ALL ON" : "⚡ ALL ON";
     }
 
-    function stopFlow() {
-      flowRunId++;
-      if (flowTimerId !== null) {
-        clearTimeout(flowTimerId);
-        flowTimerId = null;
+    function stopSequence() {
+      sequenceRunId++;
+      if (sequenceTimerId !== null) {
+        clearTimeout(sequenceTimerId);
+        sequenceTimerId = null;
       }
-      if (activeFlowMode !== null) {
-        activeFlowMode = null;
-        updateFlowButtonsUI();
+      if (activeSequenceMode !== null) {
+        activeSequenceMode = null;
+        updateSequenceButtonsUI();
       }
     }
 
+    // Flow / Loop Flow: Relay 1 ON -> 320ms -> Relay 1 OFF -> 320ms -> Relay 2 ON -> ... -> Relay 8 OFF
     function startFlow(loop) {
       if (!client || !client.connected) return;
-      const targetMode = loop ? "loop" : "once";
+      const targetMode = loop ? "loop" : "flow";
 
       // Clicking the already active flow button stops it
-      if (activeFlowMode === targetMode) {
-        stopFlow();
+      if (activeSequenceMode === targetMode) {
+        stopSequence();
         return;
       }
 
-      stopFlow();
-      const myRunId = ++flowRunId;
-      activeFlowMode = targetMode;
-      updateFlowButtonsUI();
+      stopSequence();
+      const myRunId = ++sequenceRunId;
+      activeSequenceMode = targetMode;
+      updateSequenceButtonsUI();
 
       let stepIndex = 0;
-      const totalSteps = relays.length * 2; // 1..8 ON sequentially, then 1..8 OFF sequentially
+      const totalSteps = relays.length * 2; // 2 steps per relay: ON then OFF
 
       function runStep() {
-        if (myRunId !== flowRunId || !client || !client.connected) {
-          if (myRunId === flowRunId) stopFlow();
+        if (myRunId !== sequenceRunId || !client || !client.connected) {
+          if (myRunId === sequenceRunId) stopSequence();
           return;
         }
 
-        const turningOn = stepIndex < relays.length;
-        const relayIdx = (stepIndex % relays.length) + 1;
+        const relayIdx = Math.floor(stepIndex / 2) + 1;
+        const turningOn = (stepIndex % 2 === 0);
 
         updateRelayState(relayIdx, turningOn);
         publishCommand(relayIdx, turningOn);
@@ -584,18 +592,26 @@
         stepIndex++;
         if (stepIndex >= totalSteps) {
           if (!loop) {
-            activeFlowMode = null;
-            flowTimerId = null;
-            updateFlowButtonsUI();
+            activeSequenceMode = null;
+            sequenceTimerId = null;
+            updateSequenceButtonsUI();
             return;
           }
           stepIndex = 0;
         }
 
-        flowTimerId = setTimeout(runStep, FLOW_STEP_DELAY_MS);
+        sequenceTimerId = setTimeout(runStep, FLOW_STEP_DELAY_MS);
       }
 
-      runStep();
+      // If any relay is currently ON, clear all OFF first before starting Relay 1
+      const anyOn = relays.some(r => r.toggleEl.classList.contains("on"));
+      if (anyOn) {
+        client.publish(`${BASE_TOPIC}/system/all`, "ALL_OFF", { qos: 0, retain: false });
+        relays.forEach(r => updateRelayState(r.idx, false));
+        sequenceTimerId = setTimeout(runStep, FLOW_STEP_DELAY_MS);
+      } else {
+        runStep();
+      }
     }
 
     // Fast QoS 0 non-retained command dispatch (prevents stale web commands overriding physical switches)
@@ -604,16 +620,46 @@
       client.publish(`${BASE_TOPIC}/relay/${idx}/cmd`, on ? "ON" : "OFF", { qos: 0, retain: false });
     }
 
+    // Sequential ALL ON: turns Relays 1 -> 8 ON one by one (moderate 650ms wave)
     function publishAllOn() {
       if (!client || !client.connected) return;
-      stopFlow();
-      client.publish(`${BASE_TOPIC}/system/all`, "ALL_ON", { qos: 0, retain: false });
-      relays.forEach(r => updateRelayState(r.idx, true));
+      if (activeSequenceMode === "allOn") {
+        stopSequence();
+        return;
+      }
+
+      stopSequence();
+      const myRunId = ++sequenceRunId;
+      activeSequenceMode = "allOn";
+      updateSequenceButtonsUI();
+
+      let idx = 1;
+      function stepOn() {
+        if (myRunId !== sequenceRunId || !client || !client.connected) {
+          if (myRunId === sequenceRunId) stopSequence();
+          return;
+        }
+
+        updateRelayState(idx, true);
+        publishCommand(idx, true);
+
+        idx++;
+        if (idx > relays.length) {
+          activeSequenceMode = null;
+          sequenceTimerId = null;
+          updateSequenceButtonsUI();
+          return;
+        }
+
+        sequenceTimerId = setTimeout(stepOn, ALL_ON_STEP_DELAY_MS);
+      }
+
+      stepOn();
     }
 
     function publishAllOff() {
       if (!client || !client.connected) return;
-      stopFlow();
+      stopSequence();
       client.publish(`${BASE_TOPIC}/system/all`, "ALL_OFF", { qos: 0, retain: false });
       relays.forEach(r => updateRelayState(r.idx, false));
     }
@@ -623,7 +669,7 @@
       const handleToggle = (e) => {
         e.preventDefault();
         if (!client || !client.connected) return;
-        stopFlow();
+        stopSequence();
         const willTurnOn = !r.toggleEl.classList.contains("on");
         // Instant visual update (0ms delay)
         updateRelayState(r.idx, willTurnOn);
