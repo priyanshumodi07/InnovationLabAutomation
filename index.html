@@ -109,6 +109,10 @@
       box-shadow: 0 4px 14px rgba(220,38,38,0.3);
     }
     .btn-all-off:active { transform: scale(0.97); }
+    .btn-all-off.active {
+      outline: 2px solid #ffffff;
+      box-shadow: 0 0 0 4px rgba(239,68,68,0.3);
+    }
     .btn-ghost {
       background: rgba(255,255,255,0.06);
       color: var(--text);
@@ -350,7 +354,6 @@
     }
 
     function markEspOffline() {
-      supportsHwFlow = false;
       if (!espDot || !espText) return;
       espDot.classList.remove("connected");
       espText.textContent = "ESP32 Offline";
@@ -398,20 +401,16 @@
       });
     });
 
-    // ---- Sequencer & Dual-Mode Sync State ----
-    const FLOW_STEP_DELAY_MS = 320;
-    const ALL_ON_STEP_DELAY_MS = 650;
+    // ---- ACK-Gated Web Sequencer State ----
+    const FLOW_STEP_DELAY_MS = 160;
+    const ALL_STEP_DELAY_MS = 325;
     const ACK_TIMEOUT_MS = 2000;
-    let supportsHwFlow = false;
     let sequenceTimerId = null;
     let ackTimeoutId = null;
     let sequenceRunId = 0;
-    let activeSequenceMode = null;   // null | "flow" | "loop" | "allOn"
-    let activeSequenceDriver = null; // null | "hw" | "ack"
-    let pendingAck = null;           // null | { runId, type: "relay"|"preclear", idx?, expectedOn?, targets?, onMatch }
+    let activeSequenceMode = null; // null | "flow" | "loop" | "allOn" | "allOff"
+    let pendingAck = null;         // null | { runId, type: "relay"|"preclear", idx?, expectedOn?, targets?, onMatch }
     let missedAcks = 0;
-    let expectedHwFlowState = null;  // Guard against stale in-flight IDLE heartbeat after starting HW flow
-    let expectedHwFlowUntil = 0;
 
     function setConnectionState(connected) {
       if (connected) {
@@ -423,7 +422,7 @@
         loopFlowBtn.classList.remove("disabled");
         reconnectBtn.classList.add("disabled");
       } else {
-        stopSequence(false);
+        stopSequence();
         connDot.classList.remove("connected");
         connText.textContent = "Broker Disconnected";
         allOnBtn.classList.add("disabled");
@@ -505,54 +504,7 @@
           markEspOnline();
         }
 
-        // 4. Native Hardware Flow State (smart_innovation_lab_ecb_eice/system/flow/state)
-        if (topic === `${BASE_TOPIC}/system/flow/state` || topic.endsWith("/system/flow/state")) {
-          if (isRetained) return;
-          supportsHwFlow = true;
-          const mappedMode =
-            rawUpper === "FLOW" ? "flow" :
-            rawUpper === "LOOP" ? "loop" :
-            rawUpper === "ALL_ON" ? "allOn" :
-            null;
-
-          if (expectedHwFlowState) {
-            if (rawUpper === expectedHwFlowState) {
-              expectedHwFlowState = null;
-              expectedHwFlowUntil = 0;
-            } else if (rawUpper === "IDLE" && Date.now() < expectedHwFlowUntil) {
-              return; // Ignore stale heartbeat IDLE sent before our start command reached ESP32
-            } else {
-              expectedHwFlowState = null;
-              expectedHwFlowUntil = 0;
-            }
-          }
-
-          if (activeSequenceDriver === "ack") {
-            if (mappedMode !== null) {
-              // Hardware started its own flow; hand off button sync cleanly
-              stopSequence(false);
-              activeSequenceDriver = "hw";
-              activeSequenceMode = mappedMode;
-              updateSequenceButtonsUI();
-            }
-            return;
-          }
-
-          if (mappedMode === null) {
-            if (activeSequenceDriver === "hw" || activeSequenceMode !== null) {
-              stopSequence(false);
-            }
-          } else {
-            activeSequenceDriver = "hw";
-            if (activeSequenceMode !== mappedMode) {
-              activeSequenceMode = mappedMode;
-              updateSequenceButtonsUI();
-            }
-          }
-          return;
-        }
-
-        // 5. System All command reflection (reflect ALL_OFF unless pre-clearing for ACK-gated flow; ALL_ON updates per relay)
+        // 4. System All command reflection (reflect ALL_OFF unless pre-clearing for Flow)
         if (topic === `${BASE_TOPIC}/system/all` || topic.endsWith("/system/all")) {
           if (raw.length === 0) return;
           if (!isOn && !(pendingAck && pendingAck.type === "preclear")) {
@@ -563,7 +515,7 @@
           return;
         }
 
-        // 6. Individual Relay State (smart_innovation_lab_ecb_eice/relay/{1-8}/state)
+        // 5. Individual Relay State (smart_innovation_lab_ecb_eice/relay/{1-8}/state)
         const matchRelay = topic.match(/relay\/(\d+)\/state$/i);
         if (matchRelay) {
           const idx = Number(matchRelay[1]);
@@ -587,7 +539,7 @@
           return;
         }
 
-        // 7. Physical Switch State (smart_innovation_lab_ecb_eice/switch/{1-8}/state)
+        // 6. Physical Switch State (smart_innovation_lab_ecb_eice/switch/{1-8}/state)
         const matchSw = topic.match(/switch\/(\d+)\/state$/i);
         if (matchSw) {
           const idx = Number(matchSw[1]);
@@ -607,7 +559,6 @@
         client.subscribe(`${BASE_TOPIC}/switch/${i}/state`, { qos: 0 });
       }
       client.subscribe(`${BASE_TOPIC}/system/all`, { qos: 0 });
-      client.subscribe(`${BASE_TOPIC}/system/flow/state`, { qos: 0 });
       client.subscribe(`${BASE_TOPIC}/status`, { qos: 0 });
       client.subscribe(`${BASE_TOPIC}/ip`, { qos: 0 });
     }
@@ -621,9 +572,11 @@
       flowBtn.classList.toggle("active", activeSequenceMode === "flow");
       loopFlowBtn.classList.toggle("active", activeSequenceMode === "loop");
       allOnBtn.classList.toggle("active", activeSequenceMode === "allOn");
+      allOffBtn.classList.toggle("active", activeSequenceMode === "allOff");
       flowBtn.textContent = activeSequenceMode === "flow" ? "■ Stop Flow" : "🌊 Flow";
       loopFlowBtn.textContent = activeSequenceMode === "loop" ? "■ Stop Loop Flow" : "🔁 Loop Flow";
       allOnBtn.textContent = activeSequenceMode === "allOn" ? "■ Stop ALL ON" : "⚡ ALL ON";
+      allOffBtn.textContent = activeSequenceMode === "allOff" ? "■ Stop ALL OFF" : "⬛ ALL OFF";
     }
 
     function clearAckTimer() {
@@ -634,13 +587,7 @@
       pendingAck = null;
     }
 
-    function publishFlowCommand(cmd) {
-      if (!client || !client.connected) return;
-      client.publish(`${BASE_TOPIC}/system/flow`, cmd, { qos: 0, retain: false });
-    }
-
-    function stopSequence(notifyHardware = true) {
-      const wasHw = (activeSequenceDriver === "hw");
+    function stopSequence() {
       sequenceRunId++;
       if (sequenceTimerId !== null) {
         clearTimeout(sequenceTimerId);
@@ -648,47 +595,51 @@
       }
       clearAckTimer();
       missedAcks = 0;
-      expectedHwFlowState = null;
-      expectedHwFlowUntil = 0;
 
-      if (notifyHardware && wasHw && client && client.connected) {
-        publishFlowCommand("STOP");
-      }
-
-      activeSequenceDriver = null;
       if (activeSequenceMode !== null) {
         activeSequenceMode = null;
         updateSequenceButtonsUI();
       }
     }
 
-    // Flow / Loop Flow: Relay 1 ON -> 320ms -> Relay 1 OFF -> 320ms -> Relay 2 ON -> ... -> Relay 8 OFF
+    // Dispatches 1 MQTT command and waits for live hardware state confirmation before continuing
+    function dispatchAckStep(runId, idx, expectedOn, onAdvance) {
+      clearAckTimer();
+      pendingAck = {
+        runId,
+        type: "relay",
+        idx,
+        expectedOn,
+        onMatch: onAdvance
+      };
+      ackTimeoutId = setTimeout(() => {
+        if (runId !== sequenceRunId) return;
+        clearAckTimer();
+        missedAcks++;
+        if (missedAcks >= 2) {
+          stopSequence();
+          return;
+        }
+        onAdvance();
+      }, ACK_TIMEOUT_MS);
+
+      publishCommand(idx, expectedOn);
+    }
+
+    // Flow / Loop Flow: Relay 1 ON -> 160ms -> Relay 1 OFF -> 160ms -> Relay 2 ON -> ... -> Relay 8 OFF
     function startFlow(loop) {
       if (!client || !client.connected) return;
       const targetMode = loop ? "loop" : "flow";
 
       // Clicking the already active flow button stops it
       if (activeSequenceMode === targetMode) {
-        stopSequence(true);
+        stopSequence();
         return;
       }
 
-      stopSequence(false);
+      stopSequence();
       const myRunId = ++sequenceRunId;
       activeSequenceMode = targetMode;
-
-      // Mode A: Native Hardware Flow on ESP32 (zero WAN lag or command bursts)
-      if (supportsHwFlow) {
-        activeSequenceDriver = "hw";
-        expectedHwFlowState = loop ? "LOOP" : "FLOW";
-        expectedHwFlowUntil = Date.now() + 1200;
-        updateSequenceButtonsUI();
-        publishFlowCommand(loop ? "LOOP" : "ONCE");
-        return;
-      }
-
-      // Mode B: Strict ACK-Gated Fallback (waits for hardware state echo before timing next 320ms step)
-      activeSequenceDriver = "ack";
       updateSequenceButtonsUI();
 
       let stepIndex = 0;
@@ -696,7 +647,7 @@
 
       function runStep() {
         if (myRunId !== sequenceRunId || !client || !client.connected) {
-          if (myRunId === sequenceRunId) stopSequence(false);
+          if (myRunId === sequenceRunId) stopSequence();
           return;
         }
 
@@ -705,41 +656,20 @@
         stepIndex++;
         const isLastStep = (stepIndex >= totalSteps);
 
-        const advanceAfterStep = () => {
+        dispatchAckStep(myRunId, relayIdx, turningOn, () => {
           if (myRunId !== sequenceRunId) return;
           if (isLastStep) {
             if (!loop) {
-              stopSequence(false);
+              stopSequence();
               return;
             }
             stepIndex = 0;
           }
           sequenceTimerId = setTimeout(runStep, FLOW_STEP_DELAY_MS);
-        };
-
-        clearAckTimer();
-        pendingAck = {
-          runId: myRunId,
-          type: "relay",
-          idx: relayIdx,
-          expectedOn: turningOn,
-          onMatch: advanceAfterStep
-        };
-        ackTimeoutId = setTimeout(() => {
-          if (myRunId !== sequenceRunId) return;
-          clearAckTimer();
-          missedAcks++;
-          if (missedAcks >= 2) {
-            stopSequence(false);
-            return;
-          }
-          advanceAfterStep();
-        }, ACK_TIMEOUT_MS);
-
-        publishCommand(relayIdx, turningOn);
+        });
       }
 
-      // If any relay is currently ON, send ALL_OFF and wait for hardware confirmation before starting Relay 1
+      // If any relay is currently ON, clear all OFF first before starting Relay 1
       const onRelayIds = relays.filter(r => r.toggleEl.classList.contains("on")).map(r => r.idx);
       if (onRelayIds.length > 0) {
         clearAckTimer();
@@ -770,92 +700,50 @@
       client.publish(`${BASE_TOPIC}/relay/${idx}/cmd`, on ? "ON" : "OFF", { qos: 0, retain: false });
     }
 
-    // Sequential ALL ON: turns Relays 1 -> 8 ON one by one (moderate 650ms wave)
-    function publishAllOn() {
+    // Sequential ALL ON / ALL OFF: switches Relays 1 -> 8 one by one (325ms wave, ACK-gated)
+    function startSequentialAll(turnOn) {
       if (!client || !client.connected) return;
-      if (activeSequenceMode === "allOn") {
-        stopSequence(true);
+      const targetMode = turnOn ? "allOn" : "allOff";
+      if (activeSequenceMode === targetMode) {
+        stopSequence();
         return;
       }
 
-      stopSequence(false);
+      stopSequence();
       const myRunId = ++sequenceRunId;
-      activeSequenceMode = "allOn";
-
-      // Mode A: Native Hardware Sequential ALL ON on ESP32
-      if (supportsHwFlow) {
-        activeSequenceDriver = "hw";
-        expectedHwFlowState = "ALL_ON";
-        expectedHwFlowUntil = Date.now() + 1200;
-        updateSequenceButtonsUI();
-        publishFlowCommand("ALL_ON");
-        return;
-      }
-
-      // Mode B: Strict ACK-Gated Fallback (skips already-ON relays since ESP32 does not republish unchanged state)
-      activeSequenceDriver = "ack";
+      activeSequenceMode = targetMode;
       updateSequenceButtonsUI();
 
       let idx = 1;
-      function stepOn() {
-        if (myRunId !== sequenceRunId || !client || !client.connected) {
-          if (myRunId === sequenceRunId) stopSequence(false);
-          return;
-        }
-
-        while (idx <= relays.length && isRelayUiOn(idx)) {
+      function advanceIdxToNextTarget() {
+        while (idx <= relays.length && isRelayUiOn(idx) === turnOn) {
           idx++;
         }
-        if (idx > relays.length) {
-          stopSequence(false);
+        return idx <= relays.length;
+      }
+
+      function stepNext() {
+        if (myRunId !== sequenceRunId || !client || !client.connected) {
+          if (myRunId === sequenceRunId) stopSequence();
+          return;
+        }
+        if (!advanceIdxToNextTarget()) {
+          stopSequence();
           return;
         }
 
-        const currentIdx = idx;
-        idx++;
-
-        const advanceAfterOn = () => {
+        const currentIdx = idx++;
+        dispatchAckStep(myRunId, currentIdx, turnOn, () => {
           if (myRunId !== sequenceRunId) return;
-          while (idx <= relays.length && isRelayUiOn(idx)) {
-            idx++;
-          }
-          if (idx > relays.length) {
-            stopSequence(false);
+          if (!advanceIdxToNextTarget()) {
+            stopSequence();
             return;
           }
-          sequenceTimerId = setTimeout(stepOn, ALL_ON_STEP_DELAY_MS);
-        };
-
-        clearAckTimer();
-        pendingAck = {
-          runId: myRunId,
-          type: "relay",
-          idx: currentIdx,
-          expectedOn: true,
-          onMatch: advanceAfterOn
-        };
-        ackTimeoutId = setTimeout(() => {
-          if (myRunId !== sequenceRunId) return;
-          clearAckTimer();
-          missedAcks++;
-          if (missedAcks >= 2) {
-            stopSequence(false);
-            return;
-          }
-          advanceAfterOn();
-        }, ACK_TIMEOUT_MS);
-
-        publishCommand(currentIdx, true);
+          sequenceTimerId = setTimeout(stepNext, ALL_STEP_DELAY_MS);
+        });
       }
 
-      stepOn();
-    }
-
-    function publishAllOff() {
-      if (!client || !client.connected) return;
-      stopSequence(false);
-      client.publish(`${BASE_TOPIC}/system/all`, "ALL_OFF", { qos: 0, retain: false });
-      relays.forEach(r => updateRelayState(r.idx, false));
+      stepNext();
     }
 
     // ---- UI Click Handlers (Instant 0ms tactile response on Card or Switch) ----
@@ -863,7 +751,7 @@
       const handleToggle = (e) => {
         e.preventDefault();
         if (!client || !client.connected) return;
-        stopSequence(false);
+        stopSequence();
         const willTurnOn = !r.toggleEl.classList.contains("on");
         // Instant visual update (0ms delay)
         updateRelayState(r.idx, willTurnOn);
@@ -876,12 +764,12 @@
 
     allOnBtn.addEventListener("click", (e) => {
       e.preventDefault();
-      publishAllOn();
+      startSequentialAll(true);
     });
 
     allOffBtn.addEventListener("click", (e) => {
       e.preventDefault();
-      publishAllOff();
+      startSequentialAll(false);
     });
 
     flowBtn.addEventListener("click", (e) => {
